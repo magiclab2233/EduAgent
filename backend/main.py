@@ -7,6 +7,13 @@ visualizations and capture deployed URLs for frontend embedding.
 
 from __future__ import annotations
 
+# Windows: 强制使用 ProactorEventLoop 以支持 asyncio subprocess
+import sys
+import asyncio
+
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
 # 加载 .env 文件（必须在其他导入之前）
 from dotenv import load_dotenv
 load_dotenv()

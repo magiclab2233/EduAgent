@@ -32,7 +32,7 @@ class ContentMerger:
             base_url: API base URL
             model: Model to use for content summarization
         """
-        self.api_key = api_key or os.getenv("MOONSHOT_API_KEY")
+        self.api_key = api_key or os.getenv("MOONSHOT_API_KEY") or os.getenv("KIMI_API_KEY")
         self.client = OpenAI(
             api_key=self.api_key,
             base_url=base_url,

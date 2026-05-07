@@ -14,6 +14,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import shutil
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from typing import AsyncIterator, NamedTuple
@@ -90,16 +92,15 @@ class ManimExecutor:
         Check if Manim is installed and accessible.
         
         Returns:
-            True if manim command is available
+            True if manim is available via python -m manim
         """
         try:
-            proc = await asyncio.create_subprocess_exec(
-                "manim", "--version",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+            result = await asyncio.to_thread(
+                subprocess.run,
+                [sys.executable, "-m", "manim", "--version"],
+                capture_output=True,
             )
-            await proc.communicate()
-            return proc.returncode == 0
+            return result.returncode == 0
         except FileNotFoundError:
             return False
             
@@ -154,9 +155,11 @@ class ManimExecutor:
                 data={"stage": "rendering", "progress": 30},
             )
             
-            # Run manim
+            # Run manim via python -m manim
             quality_flag = self._get_quality_flag()
             cmd = [
+                sys.executable,
+                "-m",
                 "manim",
                 quality_flag,
                 "--disable_caching",
@@ -167,82 +170,99 @@ class ManimExecutor:
             
             logger.info(f"Running: {' '.join(cmd)} in {task_dir}")
             
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(task_dir),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            
-            # Track animation progress
+            # Use threaded subprocess for Windows compatibility
+            import queue
+            output_q: queue.Queue = queue.Queue()
+            stderr_output = []
             animation_count = 0
             estimated_animations = 10  # Default estimate
             
-            # Stream output with progress parsing
-            async def read_stream(stream, is_stderr=False):
-                nonlocal animation_count, estimated_animations
-                while True:
-                    line = await stream.readline()
-                    if not line:
-                        break
-                    text = line.decode("utf-8", errors="ignore").strip()
-                    if text:
-                        logger.info(f"Manim: {text}")
-                        
-                        # Parse animation progress from output
-                        # Format: "Animation X : Partial movie file..."
-                        if "Animation" in text and "Partial" in text:
-                            try:
-                                # Extract animation number
-                                parts = text.split()
-                                for i, p in enumerate(parts):
-                                    if p == "Animation" and i + 1 < len(parts):
-                                        num = int(parts[i + 1])
-                                        animation_count = max(animation_count, num + 1)
-                                        # Calculate progress (30-80 range)
-                                        anim_progress = 30 + int(
-                                            (animation_count / estimated_animations) * 50
-                                        )
-                                        anim_progress = min(anim_progress, 75)
-                                        yield ExecutionEvent(
-                                            event="progress",
-                                            message=f"正在渲染动画 {animation_count}...",
-                                            data={
-                                                "stage": "rendering",
-                                                "progress": anim_progress,
-                                            },
-                                        )
-                                        break
-                            except (ValueError, IndexError):
-                                pass
-                        
-                        # Check for total animation count
-                        if "Played" in text and "animations" in text:
-                            try:
-                                parts = text.split()
-                                for i, p in enumerate(parts):
-                                    if p == "Played" and i + 1 < len(parts):
-                                        estimated_animations = int(parts[i + 1])
-                                        break
-                            except (ValueError, IndexError):
-                                pass
-                        
-                        yield ExecutionEvent(
-                            event="output",
-                            message=text,
-                            data={"stderr": is_stderr},
-                        )
-                        
-            # Read both streams
-            stderr_output = []
-            async for event in read_stream(proc.stdout):
-                yield event
-            async for event in read_stream(proc.stderr, True):
-                stderr_output.append(event.message)
-                yield event
+            def run_manim():
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(task_dir),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="ignore",
+                    bufsize=1,
+                )
                 
-            # Wait for completion
-            await proc.wait()
+                def read_pipe(pipe, is_stderr):
+                    for line in pipe:
+                        text = line.strip()
+                        if text:
+                            output_q.put(("stderr" if is_stderr else "stdout", text))
+                
+                import threading
+                t_out = threading.Thread(target=read_pipe, args=(proc.stdout, False))
+                t_err = threading.Thread(target=read_pipe, args=(proc.stderr, True))
+                t_out.start()
+                t_err.start()
+                proc.wait()
+                t_out.join()
+                t_err.join()
+                return proc.returncode
+            
+            manim_task = asyncio.create_task(asyncio.to_thread(run_manim))
+            
+            # Drain queue while manim runs
+            while not manim_task.done() or not output_q.empty():
+                try:
+                    stream_type, text = output_q.get(timeout=0.1)
+                except queue.Empty:
+                    await asyncio.sleep(0.05)
+                    continue
+                
+                if text:
+                    logger.info(f"Manim: {text}")
+                    is_stderr = stream_type == "stderr"
+                    if is_stderr:
+                        stderr_output.append(text)
+                    
+                    # Parse animation progress from output
+                    if "Animation" in text and "Partial" in text:
+                        try:
+                            parts = text.split()
+                            for i, p in enumerate(parts):
+                                if p == "Animation" and i + 1 < len(parts):
+                                    num = int(parts[i + 1])
+                                    animation_count = max(animation_count, num + 1)
+                                    anim_progress = 30 + int(
+                                        (animation_count / estimated_animations) * 50
+                                    )
+                                    anim_progress = min(anim_progress, 75)
+                                    yield ExecutionEvent(
+                                        event="progress",
+                                        message=f"正在渲染动画 {animation_count}...",
+                                        data={
+                                            "stage": "rendering",
+                                            "progress": anim_progress,
+                                        },
+                                    )
+                                    break
+                        except (ValueError, IndexError):
+                            pass
+                    
+                    # Check for total animation count
+                    if "Played" in text and "animations" in text:
+                        try:
+                            parts = text.split()
+                            for i, p in enumerate(parts):
+                                if p == "Played" and i + 1 < len(parts):
+                                    estimated_animations = int(parts[i + 1])
+                                    break
+                        except (ValueError, IndexError):
+                            pass
+                    
+                    yield ExecutionEvent(
+                        event="output",
+                        message=text,
+                        data={"stderr": is_stderr},
+                    )
+            
+            returncode = await manim_task
             
             yield ExecutionEvent(
                 event="progress",
@@ -250,12 +270,12 @@ class ManimExecutor:
                 data={"stage": "finalizing", "progress": 80},
             )
             
-            if proc.returncode != 0:
+            if returncode != 0:
                 error_msg = "\n".join(stderr_output[-5:])
                 yield ExecutionEvent(
                     event="error",
                     message=f"Manim渲染失败: {error_msg}",
-                    data={"returncode": proc.returncode},
+                    data={"returncode": returncode},
                 )
                 return
                 
@@ -308,17 +328,15 @@ class ManimExecutor:
         Returns:
             Path to video file or None if not found
         """
-        # Check common output locations
+        # Check common output locations using relative glob patterns
         search_patterns = [
-            task_dir / "media" / "videos" / "**" / "*.mp4",
-            task_dir / "**" / f"{task_id}.mp4",
-            task_dir / "**" / "MainScene.mp4",
+            "media/videos/**/*.mp4",
+            f"**/{task_id}.mp4",
+            "**/MainScene.mp4",
         ]
         
         for pattern in search_patterns:
-            matches = list(task_dir.glob(
-                str(pattern).replace(str(task_dir) + "/", "")
-            ))
+            matches = list(task_dir.glob(pattern))
             if matches:
                 # Return the most recent file
                 return max(matches, key=lambda p: p.stat().st_mtime)

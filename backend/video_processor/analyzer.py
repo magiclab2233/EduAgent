@@ -37,9 +37,9 @@ class ContentAnalyzer:
             model: Vision model to use
             max_concurrent: Maximum concurrent API calls
         """
-        self.api_key = api_key or os.getenv("MOONSHOT_API_KEY")
+        self.api_key = api_key or os.getenv("MOONSHOT_API_KEY") or os.getenv("KIMI_API_KEY")
         if not self.api_key:
-            raise ValueError("MOONSHOT_API_KEY environment variable is required")
+            raise ValueError("MOONSHOT_API_KEY or KIMI_API_KEY environment variable is required")
         
         self.client = AsyncOpenAI(
             api_key=self.api_key,
